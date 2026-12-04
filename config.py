@@ -20,7 +20,7 @@ def get_yandex_token() -> str:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", GetPassWarning)
                 token = getpass("Enter Yandex Disk OAuth token: ")
-        except (EOFError, GetPassWarning, KeyboardInterrupt):
+        except (EOFError, GetPassWarning):
             raise ConfigurationError(
                 "Secure token input was unavailable or cancelled."
             ) from None

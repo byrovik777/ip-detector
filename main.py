@@ -1,21 +1,23 @@
 """Entry point for the IP Detector application."""
 
-import sys
-
 from clients.ipify import IpifyClient
 from clients.ipinfo import IPInfoClient
 from clients.yandex_disk import YandexDiskClient
 from config import get_yandex_token
 from exceptions import ApiError, ConfigurationError
+from logging_config import configure_logging
 from report import build_report
 
 
 def main() -> int:
     """Run the complete IP Detector workflow."""
 
+    logger = configure_logging()
+
     try:
-        print("Starting IP Detector application.")
-        print(
+        logger.info("Application started.")
+
+        logger.info(
             "This application retrieves your public IP and approximate "
             "city and uploads a report to your Yandex Disk."
         )
@@ -25,44 +27,49 @@ def main() -> int:
         ipify = IpifyClient()
         public_ip = ipify.get_public_ip()
 
-        print("Public IPv4 address retrieved successfully.")
+        logger.info("Public IPv4 address retrieved successfully.")
 
         ipinfo = IPInfoClient()
         geo_info = ipinfo.get_geo_info(public_ip)
 
-        print("Geolocation information retrieved successfully.")
+        logger.info("Geolocation information retrieved successfully.")
 
         content = build_report(
             public_ip=public_ip,
             city=geo_info["city"],
         )
 
-        print("JSON report generated successfully.")
+        logger.info("JSON report generated successfully.")
 
         disk = YandexDiskClient(token)
         disk.create_folder()
 
-        print("Yandex Disk folder is ready.")
+        logger.info("Yandex Disk folder is ready.")
 
         filename = disk.upload_json(content)
 
-        print("JSON report uploaded and verified successfully.")
+        logger.info("JSON report uploaded and verified successfully.")
+        logger.info("Application completed successfully.")
+
         print(f"Remote file: IP-Detector/{filename}")
-        print("Application completed successfully.")
 
         return 0
 
     except ConfigurationError as error:
-        print(f"Configuration error: {error}", file=sys.stderr)
+        logger.error("Configuration error: %s", error)
         return 1
 
     except ApiError as error:
-        print(f"API error: {error}", file=sys.stderr)
+        logger.error("API error: %s", error)
         return 1
 
     except KeyboardInterrupt:
-        print("Operation cancelled by user.", file=sys.stderr)
+        logger.warning("Operation cancelled by user.")
         return 130
+
+    except Exception:
+        logger.critical("Unexpected application error.")
+        return 2
 
 
 if __name__ == "__main__":
