@@ -1,5 +1,10 @@
 """Client for the Yandex Disk REST API."""
 
+import re
+import time
+from urllib.parse import urlsplit
+from uuid import uuid4
+
 import requests
 
 from exceptions import ApiError
@@ -11,6 +16,7 @@ class YandexDiskClient:
     BASE_URL = "https://cloud-api.yandex.net/v1/disk"
     TIMEOUT = (3.05, 15)
     FOLDER_PATH = "disk:/IP-Detector"
+    MAX_PAYLOAD_SIZE = 64 * 1024
 
     def __init__(self, token: str) -> None:
         """Initialize the client with an OAuth token."""
@@ -99,3 +105,170 @@ class YandexDiskClient:
 
         if not isinstance(data, dict) or data.get("type") != "dir":
             raise ApiError("Existing resource is not a directory.")
+
+    @staticmethod
+    def _validate_upload_url(url: str) -> None:
+        """Reject unexpected or insecure upload destinations."""
+
+        if not isinstance(url, str) or not url:
+            raise ApiError("Upload URL is missing or invalid.")
+
+        if (
+            not url.isascii()
+            or "\\" in url
+            or any(
+                char.isspace() or not char.isprintable()
+                for char in url
+            )
+        ):
+            raise ApiError("Upload URL contains invalid characters.")
+
+        try:
+            parsed = urlsplit(url)
+            port = parsed.port
+        except ValueError:
+            raise ApiError("Invalid upload URL.") from None
+
+        if parsed.scheme != "https":
+            raise ApiError("Upload URL must use HTTPS.")
+
+        if parsed.username is not None or parsed.password is not None:
+            raise ApiError("Credentials in upload URL are forbidden.")
+
+        if port not in (None, 443):
+            raise ApiError("Unexpected upload URL port.")
+
+        if parsed.fragment or not parsed.path:
+            raise ApiError("Unexpected upload URL structure.")
+
+        hostname = parsed.hostname or ""
+
+        allowed_pattern = (
+            r"uploader[a-z0-9-]*\.(disk|dst)\.yandex\.net"
+        )
+
+        if not re.fullmatch(allowed_pattern, hostname):
+            raise ApiError("Untrusted upload destination.")
+
+    def _get_upload_url(self, remote_path: str) -> str:
+        """Retrieve and validate a temporary upload URL."""
+
+        response = self._request(
+            method="GET",
+            endpoint="resources/upload",
+            params={
+                "path": remote_path,
+                "overwrite": "false",
+            },
+        )
+
+        if response.status_code != 200:
+            raise ApiError(
+                f"Upload URL request failed: HTTP "
+                f"{response.status_code}."
+            )
+
+        try:
+            data = response.json()
+        except ValueError:
+            raise ApiError(
+                "Invalid upload URL response."
+            ) from None
+
+        if not isinstance(data, dict):
+            raise ApiError("Unexpected upload response structure.")
+
+        if data.get("method") != "PUT":
+            raise ApiError("Unexpected upload HTTP method.")
+
+        if data.get("templated") is not False:
+            raise ApiError("Templated upload URLs are not supported.")
+
+        url = data.get("href")
+        self._validate_upload_url(url)
+
+        return url
+
+    def _verify_upload(
+        self,
+        remote_path: str,
+        expected_size: int,
+    ) -> None:
+        """Verify that the uploaded file exists and has the right size."""
+
+        for attempt in range(5):
+            response = self._request(
+                method="GET",
+                endpoint="resources",
+                params={
+                    "path": remote_path,
+                    "fields": "type,size",
+                },
+            )
+
+            if response.status_code == 200:
+                try:
+                    data = response.json()
+                except ValueError:
+                    raise ApiError(
+                        "Invalid file metadata."
+                    ) from None
+
+                if (
+                    not isinstance(data, dict)
+                    or data.get("type") != "file"
+                    or data.get("size") != expected_size
+                ):
+                    raise ApiError("Uploaded file validation failed.")
+
+                return
+
+            if response.status_code != 404:
+                raise ApiError(
+                    f"Upload verification failed: HTTP "
+                    f"{response.status_code}."
+                )
+
+            if attempt < 4:
+                time.sleep(2)
+
+        raise ApiError("Uploaded file could not be verified.")
+
+    def upload_json(self, content: bytes) -> str:
+        """Upload JSON content without creating a local file."""
+
+        if not isinstance(content, bytes) or not content:
+            raise ApiError("Upload content is missing or invalid.")
+
+        if len(content) > self.MAX_PAYLOAD_SIZE:
+            raise ApiError("Upload content exceeds the size limit.")
+
+        filename = f"ip_report_{uuid4().hex}.json"
+        remote_path = f"{self.FOLDER_PATH}/{filename}"
+
+        upload_url = self._get_upload_url(remote_path)
+
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+
+                response = session.put(
+                    upload_url,
+                    data=content,
+                    headers={
+                        "Content-Type": "application/json",
+                    },
+                    timeout=self.TIMEOUT,
+                    allow_redirects=False,
+                )
+        except requests.exceptions.RequestException:
+            raise ApiError("File upload request failed.") from None
+
+        if response.status_code not in (201, 202):
+            raise ApiError(
+                f"File upload failed: HTTP {response.status_code}."
+            )
+
+        self._verify_upload(remote_path, len(content))
+
+        return filename
