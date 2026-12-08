@@ -6,8 +6,8 @@ from getpass import GetPassWarning, getpass
 
 from exceptions import ConfigurationError
 
-
-TOKEN_ENV_VAR = "YANDEX_DISK_TOKEN"
+# Environment variable name only; contains no secret value.
+TOKEN_ENV_VAR = "YANDEX_DISK_TOKEN"  # nosec B105
 
 
 def get_yandex_token() -> str:

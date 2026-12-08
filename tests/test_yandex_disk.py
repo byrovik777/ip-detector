@@ -9,7 +9,6 @@ import requests
 from clients.yandex_disk import YandexDiskClient
 from exceptions import ApiError
 
-
 TEST_TOKEN = "unit-test-token"
 TEST_CONTENT = b'{"ip":"203.0.113.10","city":"Example City"}'
 UPLOAD_URL = "https://uploader42.disk.yandex.net/upload"

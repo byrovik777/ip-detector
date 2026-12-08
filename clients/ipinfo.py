@@ -6,6 +6,7 @@ import requests
 
 from exceptions import ApiError
 
+
 class IPInfoClient:
     """Retrieve city information for the current public IPv4 address."""
 

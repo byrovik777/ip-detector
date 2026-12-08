@@ -1,9 +1,9 @@
 """Application workflow and security regression tests."""
 
-import runpy
 import io
 import json
 import logging
+import runpy
 from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, call
