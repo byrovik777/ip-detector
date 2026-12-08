@@ -495,3 +495,118 @@ def test_upload_verification_exhausted(
 
     assert mock_api.call_count == 5
     assert mocked_sleep.call_count == 4
+
+
+# Additional error handling and coverage tests
+
+
+def test_existing_folder_verification_http_error(disk, mock_api):
+    """Reject unsuccessful existing folder verification."""
+
+    mock_api.side_effect = [
+        make_response(409),
+        make_response(403),
+    ]
+
+    with pytest.raises(ApiError):
+        disk.create_folder()
+
+    assert mock_api.call_count == 2
+
+
+def test_upload_link_http_error(disk, mock_api, mock_put):
+    """Stop processing when an upload link cannot be obtained."""
+
+    mock_api.return_value = make_response(503)
+
+    with pytest.raises(ApiError):
+        disk.upload_json(TEST_CONTENT)
+
+    assert mock_api.call_count == 1
+    mock_put.assert_not_called()
+
+
+def test_upload_link_invalid_json(disk, mock_api, mock_put):
+    """Reject malformed upload link responses."""
+
+    response = make_response(200)
+    response.json.side_effect = ValueError("Invalid JSON")
+
+    mock_api.return_value = response
+
+    with pytest.raises(ApiError):
+        disk.upload_json(TEST_CONTENT)
+
+    assert mock_api.call_count == 1
+    mock_put.assert_not_called()
+
+
+def test_verification_invalid_json(disk, mock_api):
+    """Reject malformed uploaded file metadata."""
+
+    response = make_response(200)
+    response.json.side_effect = ValueError("Invalid JSON")
+
+    mock_api.return_value = response
+
+    with pytest.raises(ApiError):
+        disk._verify_upload(
+            "disk:/IP-Detector/test.json",
+            expected_size=10,
+        )
+
+    assert mock_api.call_count == 1
+
+
+def test_verification_http_error(disk, mock_api, monkeypatch):
+    """Stop verification on unexpected HTTP errors."""
+
+    mocked_sleep = Mock()
+
+    monkeypatch.setattr(
+        "clients.yandex_disk.time.sleep",
+        mocked_sleep,
+    )
+
+    mock_api.return_value = make_response(500)
+
+    with pytest.raises(ApiError):
+        disk._verify_upload(
+            "disk:/IP-Detector/test.json",
+            expected_size=10,
+        )
+
+    assert mock_api.call_count == 1
+    mocked_sleep.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error_type",
+    [
+        requests.exceptions.Timeout,
+        requests.exceptions.ConnectionError,
+        requests.exceptions.SSLError,
+    ],
+)
+def test_upload_network_failure(
+    disk,
+    mock_api,
+    mock_put,
+    error_type,
+):
+    """Handle upload failures without exposing sensitive data."""
+
+    mock_api.return_value = make_upload_link()
+
+    mock_put.side_effect = error_type(
+        f"Sensitive details: {TEST_TOKEN}"
+    )
+
+    with pytest.raises(ApiError) as error:
+        disk.upload_json(TEST_CONTENT)
+
+    assert TEST_TOKEN not in str(error.value)
+    assert "Sensitive details:" not in str(error.value)
+
+    assert mock_api.call_count == 1
+    assert mock_put.call_count == 1
