@@ -1,6 +1,7 @@
 """Unit and security regression tests for YandexDiskClient."""
 
 import re
+from hashlib import sha256
 from unittest.mock import Mock, call
 
 import pytest
@@ -11,11 +12,13 @@ from exceptions import ApiError
 
 TEST_TOKEN = "unit-test-token"
 TEST_CONTENT = b'{"ip":"203.0.113.10","city":"Example City"}'
+TEST_SHA256 = sha256(TEST_CONTENT).hexdigest()
 UPLOAD_URL = "https://uploader42.disk.yandex.net/upload"
+TEST_REMOTE_PATH = "disk:/IP-Detector/test.json"
 
 
 def make_response(status_code, data=None):
-    """Create a controlled HTTP response."""
+    """Create a mocked HTTP response."""
 
     response = Mock()
     response.status_code = status_code
@@ -25,7 +28,7 @@ def make_response(status_code, data=None):
 
 
 def make_upload_link():
-    """Create a valid synthetic upload link response."""
+    """Create a valid mocked upload link response."""
 
     return make_response(
         200,
@@ -35,6 +38,16 @@ def make_upload_link():
             "templated": False,
         },
     )
+
+
+def make_metadata():
+    """Return valid metadata for the synthetic JSON content."""
+
+    return {
+        "type": "file",
+        "size": len(TEST_CONTENT),
+        "sha256": TEST_SHA256,
+    }
 
 
 @pytest.fixture
@@ -61,7 +74,7 @@ def mock_api(disk, monkeypatch):
 
 @pytest.fixture
 def mock_put(monkeypatch):
-    """Replace the upload request with a controlled mock."""
+    """Replace file uploads with a controlled mock."""
 
     mocked_put = Mock()
 
@@ -80,9 +93,6 @@ def mock_put(monkeypatch):
     return mocked_put
 
 
-# Upload URL validation
-
-
 @pytest.mark.parametrize(
     "url",
     [
@@ -92,7 +102,7 @@ def mock_put(monkeypatch):
     ],
 )
 def test_allowed_upload_urls(disk, url):
-    """Accept expected HTTPS upload destinations."""
+    """Accept trusted HTTPS upload destinations."""
 
     disk._validate_upload_url(url)
 
@@ -116,17 +126,14 @@ def test_allowed_upload_urls(disk, url):
     ],
 )
 def test_rejected_upload_urls(disk, url):
-    """Reject unexpected or malformed upload destinations."""
+    """Reject unexpected or invalid upload destinations."""
 
     with pytest.raises(ApiError):
         disk._validate_upload_url(url)
 
 
-# Folder management
-
-
 def test_create_folder_success(disk, mock_api):
-    """Create the application folder."""
+    """Create the application folder successfully."""
 
     mock_api.return_value = make_response(201)
 
@@ -140,7 +147,7 @@ def test_create_folder_success(disk, mock_api):
 
 
 def test_existing_folder(disk, mock_api):
-    """Verify an existing directory after HTTP 409."""
+    """Verify an existing application directory."""
 
     mock_api.side_effect = [
         make_response(409),
@@ -166,9 +173,12 @@ def test_existing_folder(disk, mock_api):
     ]
 
 
-@pytest.mark.parametrize("status_code", [301, 401, 403, 500])
+@pytest.mark.parametrize(
+    "status_code",
+    [301, 401, 403, 500],
+)
 def test_folder_creation_error(disk, mock_api, status_code):
-    """Reject unexpected folder creation responses."""
+    """Reject unsuccessful folder creation responses."""
 
     mock_api.return_value = make_response(status_code)
 
@@ -178,12 +188,14 @@ def test_folder_creation_error(disk, mock_api, status_code):
     assert mock_api.call_count == 1
 
 
-@pytest.mark.parametrize("metadata", [{"type": "file"}, []])
-def test_existing_resource_not_directory(
-    disk,
-    mock_api,
-    metadata,
-):
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"type": "file"},
+        [],
+    ],
+)
+def test_existing_resource_not_directory(disk, mock_api, metadata):
     """Reject resources that are not directories."""
 
     mock_api.side_effect = [
@@ -210,11 +222,8 @@ def test_invalid_folder_metadata(disk, mock_api):
         disk.create_folder()
 
 
-# Authenticated HTTP requests
-
-
 def test_authenticated_request(disk, monkeypatch):
-    """Verify authorization and secure request configuration."""
+    """Verify authorization and secure request settings."""
 
     mocked_request = Mock(
         return_value=make_response(201)
@@ -274,25 +283,19 @@ def test_authenticated_network_error(
     with pytest.raises(ApiError) as error:
         disk.create_folder()
 
-    assert str(error.value) == "Unable to connect to Yandex Disk."
+    assert str(error.value) == (
+        "Unable to connect to Yandex Disk."
+    )
+
     assert TEST_TOKEN not in str(error.value)
 
 
-# Secure file upload
-
-
 def test_upload_json_success(disk, mock_api, mock_put):
-    """Upload data without forwarding the OAuth token."""
+    """Upload JSON and verify its size and SHA-256 digest."""
 
     mock_api.side_effect = [
         make_upload_link(),
-        make_response(
-            200,
-            {
-                "type": "file",
-                "size": len(TEST_CONTENT),
-            },
-        ),
+        make_response(200, make_metadata()),
     ]
 
     mock_put.return_value = make_response(201)
@@ -309,7 +312,9 @@ def test_upload_json_success(disk, mock_api, mock_put):
     mock_put.assert_called_once_with(
         UPLOAD_URL,
         data=TEST_CONTENT,
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+        },
         timeout=disk.TIMEOUT,
         allow_redirects=False,
     )
@@ -328,7 +333,7 @@ def test_upload_json_success(disk, mock_api, mock_put):
             endpoint="resources",
             params={
                 "path": remote_path,
-                "fields": "type,size",
+                "fields": "type,size,sha256",
             },
         ),
     ]
@@ -348,7 +353,7 @@ def test_invalid_upload_content(
     mock_put,
     content,
 ):
-    """Reject invalid content before making HTTP requests."""
+    """Reject invalid or oversized outgoing content."""
 
     with pytest.raises(ApiError):
         disk.upload_json(content)
@@ -388,7 +393,7 @@ def test_invalid_upload_link(
     mock_put,
     payload,
 ):
-    """Prevent uploads to unexpected destinations."""
+    """Reject invalid upload link metadata."""
 
     mock_api.return_value = make_response(200, payload)
 
@@ -398,14 +403,17 @@ def test_invalid_upload_link(
     mock_put.assert_not_called()
 
 
-@pytest.mark.parametrize("status_code", [302, 403, 500])
+@pytest.mark.parametrize(
+    "status_code",
+    [302, 403, 500],
+)
 def test_upload_http_error(
     disk,
     mock_api,
     mock_put,
     status_code,
 ):
-    """Reject unsuccessful upload responses."""
+    """Reject unsuccessful file upload responses."""
 
     mock_api.return_value = make_upload_link()
     mock_put.return_value = make_response(status_code)
@@ -417,9 +425,6 @@ def test_upload_http_error(
     assert mock_put.call_count == 1
 
 
-# Post-upload verification
-
-
 @pytest.mark.parametrize(
     "metadata",
     [
@@ -428,14 +433,15 @@ def test_upload_http_error(
     ],
 )
 def test_invalid_file_metadata(disk, mock_api, metadata):
-    """Reject unexpected resource types and file sizes."""
+    """Reject incorrect resource types and file sizes."""
 
     mock_api.return_value = make_response(200, metadata)
 
     with pytest.raises(ApiError, match="validation failed"):
         disk._verify_upload(
-            "disk:/IP-Detector/test.json",
-            expected_size=10,
+            remote_path=TEST_REMOTE_PATH,
+            expected_size=len(TEST_CONTENT),
+            expected_sha256=TEST_SHA256,
         )
 
 
@@ -444,7 +450,7 @@ def test_upload_verification_retry(
     mock_api,
     monkeypatch,
 ):
-    """Retry verification when a file is not yet available."""
+    """Retry verification when uploaded metadata is unavailable."""
 
     mocked_sleep = Mock()
 
@@ -455,15 +461,13 @@ def test_upload_verification_retry(
 
     mock_api.side_effect = [
         make_response(404),
-        make_response(
-            200,
-            {"type": "file", "size": 10},
-        ),
+        make_response(200, make_metadata()),
     ]
 
     disk._verify_upload(
-        "disk:/IP-Detector/test.json",
-        expected_size=10,
+        remote_path=TEST_REMOTE_PATH,
+        expected_size=len(TEST_CONTENT),
+        expected_sha256=TEST_SHA256,
     )
 
     assert mock_api.call_count == 2
@@ -475,7 +479,7 @@ def test_upload_verification_exhausted(
     mock_api,
     monkeypatch,
 ):
-    """Stop verification after the configured retry limit."""
+    """Stop verification after the maximum number of retries."""
 
     mocked_sleep = Mock()
 
@@ -486,20 +490,24 @@ def test_upload_verification_exhausted(
 
     mock_api.return_value = make_response(404)
 
-    with pytest.raises(ApiError, match="could not be verified"):
+    with pytest.raises(
+        ApiError,
+        match="could not be verified",
+    ):
         disk._verify_upload(
-            "disk:/IP-Detector/test.json",
-            expected_size=10,
+            remote_path=TEST_REMOTE_PATH,
+            expected_size=len(TEST_CONTENT),
+            expected_sha256=TEST_SHA256,
         )
 
     assert mock_api.call_count == 5
     assert mocked_sleep.call_count == 4
 
 
-# Additional error handling and coverage tests
-
-
-def test_existing_folder_verification_http_error(disk, mock_api):
+def test_existing_folder_verification_http_error(
+    disk,
+    mock_api,
+):
     """Reject unsuccessful existing folder verification."""
 
     mock_api.side_effect = [
@@ -514,7 +522,7 @@ def test_existing_folder_verification_http_error(disk, mock_api):
 
 
 def test_upload_link_http_error(disk, mock_api, mock_put):
-    """Stop processing when an upload link cannot be obtained."""
+    """Stop when an upload link cannot be obtained."""
 
     mock_api.return_value = make_response(503)
 
@@ -525,7 +533,11 @@ def test_upload_link_http_error(disk, mock_api, mock_put):
     mock_put.assert_not_called()
 
 
-def test_upload_link_invalid_json(disk, mock_api, mock_put):
+def test_upload_link_invalid_json(
+    disk,
+    mock_api,
+    mock_put,
+):
     """Reject malformed upload link responses."""
 
     response = make_response(200)
@@ -550,14 +562,19 @@ def test_verification_invalid_json(disk, mock_api):
 
     with pytest.raises(ApiError):
         disk._verify_upload(
-            "disk:/IP-Detector/test.json",
-            expected_size=10,
+            remote_path=TEST_REMOTE_PATH,
+            expected_size=len(TEST_CONTENT),
+            expected_sha256=TEST_SHA256,
         )
 
     assert mock_api.call_count == 1
 
 
-def test_verification_http_error(disk, mock_api, monkeypatch):
+def test_verification_http_error(
+    disk,
+    mock_api,
+    monkeypatch,
+):
     """Stop verification on unexpected HTTP errors."""
 
     mocked_sleep = Mock()
@@ -571,8 +588,9 @@ def test_verification_http_error(disk, mock_api, monkeypatch):
 
     with pytest.raises(ApiError):
         disk._verify_upload(
-            "disk:/IP-Detector/test.json",
-            expected_size=10,
+            remote_path=TEST_REMOTE_PATH,
+            expected_size=len(TEST_CONTENT),
+            expected_sha256=TEST_SHA256,
         )
 
     assert mock_api.call_count == 1
@@ -593,7 +611,7 @@ def test_upload_network_failure(
     mock_put,
     error_type,
 ):
-    """Handle upload failures without exposing sensitive data."""
+    """Handle upload errors without exposing sensitive data."""
 
     mock_api.return_value = make_upload_link()
 
@@ -604,8 +622,106 @@ def test_upload_network_failure(
     with pytest.raises(ApiError) as error:
         disk.upload_json(TEST_CONTENT)
 
+    assert str(error.value) == "File upload request failed."
     assert TEST_TOKEN not in str(error.value)
     assert "Sensitive details:" not in str(error.value)
 
     assert mock_api.call_count == 1
     assert mock_put.call_count == 1
+
+
+# SHA-256 integrity and strict metadata validation tests.
+
+
+@pytest.mark.parametrize(
+    "hash_metadata",
+    [
+        {},
+        {"sha256": None},
+        {"sha256": 12345},
+        {"sha256": "0" * 64},
+    ],
+)
+def test_upload_integrity_failure(
+    disk,
+    mock_api,
+    mock_put,
+    hash_metadata,
+):
+    """Reject missing, invalid, or mismatched SHA-256 digests."""
+
+    metadata = {
+        "type": "file",
+        "size": len(TEST_CONTENT),
+    }
+
+    metadata.update(hash_metadata)
+
+    mock_api.side_effect = [
+        make_upload_link(),
+        make_response(200, metadata),
+    ]
+
+    mock_put.return_value = make_response(201)
+
+    with pytest.raises(
+        ApiError,
+        match="integrity verification failed",
+    ):
+        disk.upload_json(TEST_CONTENT)
+
+    assert mock_api.call_count == 2
+    assert mock_put.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "invalid_size",
+    [
+        True,
+        1.0,
+        "1",
+        None,
+    ],
+)
+def test_invalid_metadata_size_type(
+    disk,
+    mock_api,
+    invalid_size,
+):
+    """Reject non-integer sizes, even if numerically equal."""
+
+    expected_hash = sha256(b"x").hexdigest()
+
+    metadata = {
+        "type": "file",
+        "size": invalid_size,
+        "sha256": expected_hash,
+    }
+
+    mock_api.return_value = make_response(200, metadata)
+
+    with pytest.raises(ApiError, match="validation failed"):
+        disk._verify_upload(
+            remote_path=TEST_REMOTE_PATH,
+            expected_size=1,
+            expected_sha256=expected_hash,
+        )
+
+    assert mock_api.call_count == 1
+
+
+def test_uppercase_sha256(disk, mock_api):
+    """Accept uppercase hexadecimal SHA-256 representations."""
+
+    metadata = make_metadata()
+    metadata["sha256"] = TEST_SHA256.upper()
+
+    mock_api.return_value = make_response(200, metadata)
+
+    disk._verify_upload(
+        remote_path=TEST_REMOTE_PATH,
+        expected_size=len(TEST_CONTENT),
+        expected_sha256=TEST_SHA256,
+    )
+
+    assert mock_api.call_count == 1

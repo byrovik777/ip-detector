@@ -2,6 +2,7 @@
 
 import re
 import time
+from hashlib import sha256
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -50,6 +51,7 @@ class YandexDiskClient:
                     timeout=self.TIMEOUT,
                     allow_redirects=False,
                 )
+
         except requests.exceptions.RequestException:
             raise ApiError(
                 "Unable to connect to Yandex Disk."
@@ -193,8 +195,9 @@ class YandexDiskClient:
         self,
         remote_path: str,
         expected_size: int,
+        expected_sha256: str,
     ) -> None:
-        """Verify that the uploaded file exists and has the right size."""
+        """Verify uploaded file metadata and SHA-256 integrity."""
 
         for attempt in range(5):
             response = self._request(
@@ -202,7 +205,7 @@ class YandexDiskClient:
                 endpoint="resources",
                 params={
                     "path": remote_path,
-                    "fields": "type,size",
+                    "fields": "type,size,sha256",
                 },
             )
 
@@ -217,9 +220,22 @@ class YandexDiskClient:
                 if (
                     not isinstance(data, dict)
                     or data.get("type") != "file"
+                    or type(data.get("size")) is not int
                     or data.get("size") != expected_size
                 ):
-                    raise ApiError("Uploaded file validation failed.")
+                    raise ApiError(
+                        "Uploaded file validation failed."
+                    )
+
+                remote_sha256 = data.get("sha256")
+
+                if (
+                    not isinstance(remote_sha256, str)
+                    or remote_sha256.lower() != expected_sha256
+                ):
+                    raise ApiError(
+                        "Uploaded file integrity verification failed."
+                    )
 
                 return
 
@@ -235,13 +251,16 @@ class YandexDiskClient:
         raise ApiError("Uploaded file could not be verified.")
 
     def upload_json(self, content: bytes) -> str:
-        """Upload JSON content without creating a local file."""
+        """Upload and verify JSON without creating a local file."""
 
         if not isinstance(content, bytes) or not content:
             raise ApiError("Upload content is missing or invalid.")
 
         if len(content) > self.MAX_PAYLOAD_SIZE:
             raise ApiError("Upload content exceeds the size limit.")
+
+        expected_size = len(content)
+        expected_sha256 = sha256(content).hexdigest()
 
         filename = f"ip_report_{uuid4().hex}.json"
         remote_path = f"{self.FOLDER_PATH}/{filename}"
@@ -261,6 +280,7 @@ class YandexDiskClient:
                     timeout=self.TIMEOUT,
                     allow_redirects=False,
                 )
+
         except requests.exceptions.RequestException:
             raise ApiError("File upload request failed.") from None
 
@@ -269,6 +289,10 @@ class YandexDiskClient:
                 f"File upload failed: HTTP {response.status_code}."
             )
 
-        self._verify_upload(remote_path, len(content))
+        self._verify_upload(
+            remote_path=remote_path,
+            expected_size=expected_size,
+            expected_sha256=expected_sha256,
+        )
 
         return filename
