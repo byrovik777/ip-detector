@@ -1,15 +1,30 @@
 """Client for the Yandex Disk REST API."""
 
+import json
 import re
 import time
+from contextlib import closing
+from dataclasses import dataclass
 from hashlib import sha256
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import requests
 
+from clients.http_utils import NoRedirectSession, read_limited_body
 from exceptions import ApiError
 
+
+@dataclass(frozen=True)
+class _ApiResponse:
+    """Store HTTP status and bounded response content."""
+
+    status_code: int
+    body: bytes = b""
+
+    def json(self) -> object:
+        """Deserialize the validated response body."""
+        return json.loads(self.body)
 
 class YandexDiskClient:
     """Manage application resources on Yandex Disk."""
@@ -29,6 +44,7 @@ class YandexDiskClient:
         return {
             "Authorization": f"OAuth {self._token}",
             "Accept": "application/json",
+            "Accept-Encoding": "identity",
         }
 
     def _request(
@@ -36,21 +52,35 @@ class YandexDiskClient:
         method: str,
         endpoint: str,
         params: dict[str, str],
-    ) -> requests.Response:
-        """Execute an authenticated REST API request."""
+    ) -> _ApiResponse:
+        """Execute an authenticated and bounded HTTP request."""
 
         try:
-            with requests.Session() as session:
+            with NoRedirectSession() as session:
                 session.trust_env = False
 
-                return session.request(
-                    method=method,
-                    url=f"{self.BASE_URL}/{endpoint}",
-                    headers=self._get_headers(),
-                    params=params,
-                    timeout=self.TIMEOUT,
-                    allow_redirects=False,
-                )
+                with closing(
+                    session.request(
+                        method=method,
+                        url=f"{self.BASE_URL}/{endpoint}",
+                        headers=self._get_headers(),
+                        params=params,
+                        timeout=self.TIMEOUT,
+                        allow_redirects=False,
+                        stream=True,
+                    )
+                ) as response:
+
+                    status_code = response.status_code
+                    content = b""
+
+                    if method == "GET" and status_code == 200:
+                        content = read_limited_body(response)
+
+                    return _ApiResponse(
+                        status_code=status_code,
+                        body=content,
+                    )
 
         except requests.exceptions.RequestException:
             raise ApiError(
@@ -100,7 +130,7 @@ class YandexDiskClient:
 
         try:
             data = response.json()
-        except ValueError:
+        except (ValueError, RecursionError):
             raise ApiError(
                 "Yandex Disk returned invalid JSON."
             ) from None
@@ -172,7 +202,7 @@ class YandexDiskClient:
 
         try:
             data = response.json()
-        except ValueError:
+        except (ValueError, RecursionError):
             raise ApiError(
                 "Invalid upload URL response."
             ) from None
@@ -212,7 +242,7 @@ class YandexDiskClient:
             if response.status_code == 200:
                 try:
                     data = response.json()
-                except ValueError:
+                except (ValueError, RecursionError):
                     raise ApiError(
                         "Invalid file metadata."
                     ) from None
@@ -268,25 +298,31 @@ class YandexDiskClient:
         upload_url = self._get_upload_url(remote_path)
 
         try:
-            with requests.Session() as session:
+            with NoRedirectSession() as session:
                 session.trust_env = False
 
-                response = session.put(
-                    upload_url,
-                    data=content,
-                    headers={
-                        "Content-Type": "application/json",
-                    },
-                    timeout=self.TIMEOUT,
-                    allow_redirects=False,
-                )
+                with closing(
+                    session.put(
+                        upload_url,
+                        data=content,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Accept-Encoding": "identity",
+                        },
+                        timeout=self.TIMEOUT,
+                        allow_redirects=False,
+                        stream=True,
+                    )
+                ) as response:
+
+                    status_code = response.status_code
 
         except requests.exceptions.RequestException:
             raise ApiError("File upload request failed.") from None
 
-        if response.status_code not in (201, 202):
+        if status_code not in (201, 202):
             raise ApiError(
-                f"File upload failed: HTTP {response.status_code}."
+                f"File upload failed: HTTP {status_code}."
             )
 
         self._verify_upload(
