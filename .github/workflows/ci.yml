@@ -1,0 +1,139 @@
+name: DevSecOps CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUNBUFFERED: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:b109bc5f8f76a38196a3e413704fc5b9e3c32360bce4e4b603bd6f45b3721dbb
+
+jobs:
+  security-and-quality:
+    name: Security and Quality Gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check repository whitespace
+        run: git show --format=oneline --check HEAD
+
+      - name: Scan Git history for secrets
+        run: |
+          docker run --rm \
+            --network none \
+            --user "$(id -u):$(id -g)" \
+            --volume "$GITHUB_WORKSPACE:/repo:ro" \
+            "$GITLEAKS_IMAGE" \
+            git --log-opts="--all" \
+            --redact=100 --no-banner /repo
+
+      - name: Scan tracked files for secrets
+        run: |
+          scan_dir="$(mktemp -d)"
+          trap 'rm -rf "$scan_dir"' EXIT
+
+          git archive HEAD | tar -x -C "$scan_dir"
+
+          docker run --rm \
+            --network none \
+            --user "$(id -u):$(id -g)" \
+            --volume "$scan_dir:/repo:ro" \
+            "$GITLEAKS_IMAGE" \
+            dir --redact=100 --no-banner /repo
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.14.4"
+
+      - name: Create isolated Python environment
+        run: |
+          python -m venv .venv
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Set up pip
+        run: |
+          python -m pip install \
+            --only-binary=:all: \
+            pip==26.3
+
+      - name: Display environment information
+        run: |
+          python --version
+          python -m pip --version
+
+      - name: Install verified runtime dependencies
+        run: |
+          python -m pip install \
+            --require-hashes \
+            --only-binary=:all: \
+            --no-cache-dir \
+            -r requirements.lock.txt
+
+      - name: Install development dependencies
+        run: |
+          python -m pip install \
+            --only-binary=:all: \
+            --no-cache-dir \
+            -r requirements-dev.txt
+
+      - name: Check dependency consistency
+        run: python -m pip check
+
+      - name: Run Ruff code quality checks
+        run: |
+          python -m ruff check . \
+            --select E4,E7,E9,E501,F,I \
+            --line-length 79 \
+            --no-cache
+
+      - name: Run Bandit security analysis
+        run: |
+          python -m bandit -r \
+            clients \
+            config.py \
+            exceptions.py \
+            logging_config.py \
+            main.py \
+            report.py
+
+      - name: Audit locked runtime dependencies
+        run: |
+          python -m pip_audit \
+            -r requirements.lock.txt \
+            --require-hashes \
+            --disable-pip
+
+      - name: Audit installed dependencies
+        run: python -m pip_audit
+
+      - name: Run automated tests and coverage
+        run: |
+          python -B -m pytest tests/ \
+            --cov=clients \
+            --cov=config \
+            --cov=exceptions \
+            --cov=logging_config \
+            --cov=main \
+            --cov=report \
+            --cov-branch \
+            --cov-report=term-missing \
+            --cov-fail-under=90 \
+            -p no:cacheprovider
