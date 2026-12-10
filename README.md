@@ -293,14 +293,16 @@ See [SECURITY.md](SECURITY.md) for additional guidance.
 ### Windows
 
 ```powershell
-.\.venv\Scripts\python.exe main.py
+.\.venv\Scripts\python.exe -B main.py
 ```
 
 ### Linux
 
 ```bash
-.venv/bin/python main.py
+.venv/bin/python -B main.py
 ```
+
+The -B option prevents Python from writing bytecode cache files during application execution.
 
 If no token is configured, the application requests it:
 
