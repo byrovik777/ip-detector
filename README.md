@@ -1,5 +1,7 @@
 # IP Detector
 
+**English** | [Русский](README_RU.md)
+
 A security-focused Python command-line application that detects the current public IPv4 address, retrieves its approximate geographic location, and uploads a verified JSON report to Yandex Disk.
 
 The project was developed as a final assignment for the Netology AI program, with additional emphasis on secure software development, automated testing, and DevSecOps practices.
